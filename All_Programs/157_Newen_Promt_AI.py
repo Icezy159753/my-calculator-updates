@@ -34,10 +34,11 @@ except ImportError:
 
 # =====================================================================
 #  ตั้งค่า AI (OmniRoute - OpenAI compatible API)
-#  ลำดับความสำคัญ: Environment Variable > ไฟล์ .env ข้างโปรแกรม > ค่า Default
+#  Base URL: Environment Variable > ไฟล์ .env ข้างโปรแกรม > ค่า Default
+#  Model: ล็อกไว้ที่ DEFAULT_MODEL ทุกเครื่อง (User ปรับเองไม่ได้)
 # =====================================================================
 DEFAULT_BASE_URL = "https://omniroute.dpdata-tools.com/v1"
-DEFAULT_MODEL = "gemini"
+DEFAULT_MODEL = "JS Primary"
 # API key ของ OmniRoute ฝังในโปรแกรมแบบสับข้อความ (ผู้ใช้ไม่ต้องกรอกและไม่แสดงในหน้าตั้งค่า)
 _EMBEDDED_KEY_MASK = b"GetValueAI-Eng-2026-relay"
 _EMBEDDED_KEY_OBF = "NA5ZMgdeFAdxKkwkWVQaV1IBVwARVlhQG39ITGBYWBZTJHE="
@@ -108,7 +109,7 @@ def _get_ai_config():
 
     return {
         "base_url": pick("OMNIROUTE_BASE_URL", DEFAULT_BASE_URL),
-        "model": pick("OMNIROUTE_MODEL", DEFAULT_MODEL),
+        "model": DEFAULT_MODEL,           # ล็อกโมเดลเดียวกันทุกเครื่อง (ไม่อ่านจาก env/.env)
         "api_key": _embedded_api_key(),   # ใช้ key ที่ฝังในโปรแกรมเสมอ (ไม่อ่านจาก env/.env)
     }
 
@@ -1345,7 +1346,7 @@ class App:
         row_label(1, "Base URL:")
         ttk.Entry(body, textvariable=self.var_base_url, font=self.font_normal, width=52).grid(row=1, column=1, columnspan=2, sticky="ew")
         row_label(2, "Model:")
-        ttk.Entry(body, textvariable=self.var_model, font=self.font_normal, width=30).grid(row=2, column=1, sticky="w")
+        ttk.Label(body, text=f"{DEFAULT_MODEL}  (ล็อกไว้ ใช้เหมือนกันทุกเครื่อง)", style='Small.TLabel').grid(row=2, column=1, sticky="w")
         row_label(3, "API Key:")
         ttk.Label(body, text="ฝังในโปรแกรมแล้ว (ไม่ต้องกรอก)", style='Small.TLabel').grid(row=3, column=1, sticky="w")
 
