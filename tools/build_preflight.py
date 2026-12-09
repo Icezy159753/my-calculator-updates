@@ -225,7 +225,10 @@ def check(root, baseline, mapping=None):
         known = {i.module for old_name, entries in old.items() for i in entries if not i.optional
                  and (('autolychee' if old_name.endswith('158_AutoLychee_OneFile.py') else
                        'updater' if old_name == 'updater.py' else 'main') == component)}
-        sections = set(re.findall(r'^# ====== MODULE:\s*(\w+)', (root / name).read_text(encoding='utf-8-sig'), re.M)) if component == 'autolychee' else set()
+        # One-file programs (158 AutoLychee, 160 LycheeBox Studio) import their own sections by name.
+        # Their loader also registers itself as `onefile`.
+        sections = set(re.findall(r'^# ====== MODULE:\s*(\w+)', (root / name).read_text(encoding='utf-8-sig'), re.M))
+        if sections: sections.add('onefile')
         for entry in imports(tree):
             root_module = entry.module.split('.')[0]
             fresh = (entry.module, entry.relative, entry.optional, entry.dynamic) not in previous

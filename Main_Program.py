@@ -258,7 +258,7 @@ UPDATE_HISTORY_URL = "https://dp1234.vercel.app"
 PROGRAM_SUBFOLDER = "All_Programs"
 ICON_FOLDER = "Icon"
 # --- ข้อมูลโปรแกรมและ GitHub (สำคัญมาก: ต้องเปลี่ยนเป็นของคุณ) ---
-CURRENT_VERSION = "1.1.124"
+CURRENT_VERSION = "1.1.125"
 # Reused launchers read the release version without rebuilding their Python runtime.
 if getattr(sys, 'frozen', False):
     try:
@@ -805,6 +805,17 @@ PROGRAMS = [
         "entry_point": "__main__",
         "frozen_executable": "AutoLychee/AutoLychee.exe",
         "icon": "Autolychee.png",
+        "category": "Lychee", # <--- เพิ่ม category
+        "enabled": True
+    },
+    {
+        "id": "โปรแกรม LycheeBox Studio V1.0",
+        "name": "โปรแกรม LycheeBox Studio V1.0",
+        "description": "BotRun Lychee ต่อเนื่อง",
+        "type": "local_py_module",
+        "module_path": "160_LycheeBoxStudio_OneFile", # <--- ปรับชื่อ module_path
+        "entry_point": "__main__",
+        "icon": "LycheeBox.ico",
         "category": "Lychee", # <--- เพิ่ม category
         "enabled": True
     },

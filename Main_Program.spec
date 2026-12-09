@@ -53,6 +53,12 @@ hiddenimports += collect_submodules('customtkinter')
 hiddenimports += collect_submodules('pyspssio')
 hiddenimports += collect_submodules('pyreadstat')
 hiddenimports += collect_submodules('pyperclip')
+# LycheeBox Studio (All_Programs/160_LycheeBoxStudio_OneFile.py) runs from source text,
+# so PyInstaller cannot see its imports.
+hiddenimports += ['pywintypes', 'win32api', 'win32clipboard', 'win32con', 'win32gui', 'win32process',
+                  'winsound', 'csv', 'decimal', 'xml.sax.saxutils', 'zipfile']
+hiddenimports += collect_submodules('pywinauto')
+hiddenimports += collect_submodules('comtypes')
 tmp_ret = collect_all('statsmodels')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('sklearn')
