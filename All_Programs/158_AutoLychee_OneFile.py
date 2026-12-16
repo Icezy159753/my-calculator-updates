@@ -309,6 +309,8 @@ class Job:
     banner_manual: bool = False
     banner_manual_items: str = ''  # e.g. 'QUOTA1, QUOTA6' (commas, spaces or new lines between items)
     report_type: str = 'N%'
+    # Per-row save folder (user request): '' = the main output folder at the bottom of the window.
+    save_folder: str = ''
 
     def __post_init__(self):
         if not step3_allowed(self.report_type):
@@ -423,11 +425,16 @@ def job_output_name(job: Job) -> str:
     return output_name(f'{stem} {job.report_type}')
 
 
-def validate_jobs(jobs: list[Job], folder: Path, check_files=True):
+def job_folder(job: Job, folder):
+    """Where the row's file is saved: its own save folder, else the main output folder (None = not chosen)."""
+    custom = (job.save_folder or '').strip().strip('"')
+    return Path(custom) if custom else folder
+
+
+def validate_jobs(jobs: list[Job], folder, check_files=True):
+    """`folder` is the main output folder (Path), or None when it is not chosen."""
     if not jobs:
         raise ValueError('เพิ่มรายการรันอย่างน้อยหนึ่งแถว')
-    if not folder.is_dir():
-        raise ValueError('เลือกโฟลเดอร์บันทึกที่มีอยู่จริง')
     seen = set()
     pending = 0
     for index, job in enumerate(jobs, 1):
@@ -437,9 +444,11 @@ def validate_jobs(jobs: list[Job], folder: Path, check_files=True):
             if not job.history.strip():
                 raise ValueError('ยังไม่ได้ระบุ Banner จาก History')
             name = job_output_name(job)
-            if name.casefold() in seen:
-                raise ValueError('ชื่อไฟล์ซ้ำกับแถวก่อนหน้า')
-            seen.add(name.casefold())
+            target = job_folder(job, folder)
+            key = str((target or Path()) / name).casefold()
+            if key in seen:
+                raise ValueError('ชื่อไฟล์ซ้ำกับแถวก่อนหน้า (โฟลเดอร์เดียวกัน)')
+            seen.add(key)
             parse_filters(job.filter)
             if job.base and (not job.base.isdigit() or int(job.base) < 1):
                 raise ValueError('Base ต้องเป็นจำนวนเต็มบวก หรือเว้นว่าง')
@@ -449,7 +458,11 @@ def validate_jobs(jobs: list[Job], folder: Path, check_files=True):
                 raise ValueError('เปิด Banner Manual แล้วแต่ยังไม่ได้ใส่ข้อ (คลิกช่อง Banner Manual เพื่อตั้งค่า)')
             if job.status != 'OK':
                 pending += 1
-                if check_files and (folder / name).exists():
+                if target is None:
+                    raise ValueError('ยังไม่ได้เลือกโฟลเดอร์ผลลัพธ์ (หรือตั้งโฟลเดอร์บันทึกของแถวนี้ที่ปุ่มตั้งค่า Step)')
+                if not target.is_dir():
+                    raise ValueError(f'ไม่พบโฟลเดอร์บันทึก: {target}')
+                if check_files and (target / name).exists():
                     raise ValueError('มีไฟล์ผลลัพธ์อยู่แล้ว กรุณาเปลี่ยนชื่อไฟล์หรือตรวจไฟล์เดิม')
         except ValueError as exc:
             raise ValueError(f'แถว {index}: {exc}') from exc
@@ -474,7 +487,7 @@ def save_json(path: Path, value):
     temporary.replace(path)
 
 
-VERSION = '2026.11.10.2'  # shown in the title bar, the log and error files; bump with every delivered change
+VERSION = '2026.12.15.1'  # shown in the title bar, the log and error files; bump with every delivered change
 ON, OFF = 'เปิด', 'ปิด'
 CUT_MODE_LABELS = {'both': 'N + %', 'count': 'N Only', 'percent': '% Only'}
 EXPORT_MODE_LABELS = {'sheets': 'แยกชีท', 'onesheet': 'One Sheet'}
@@ -488,6 +501,7 @@ QUEUE_COLUMNS = (
     ('Type', 'report_type'),
     ('Filter', 'filter'),
     ('Base', 'base'),
+    ('โฟลเดอร์บันทึก', 'save_folder'),
     ('Step 1 Delete Total + NA', 'total_na'),
     ('Step 1 ลบแถวว่าง', 'total_na_empty_rows'),
     ('Step 2 Del Sig', 'del_sig'),
@@ -543,6 +557,8 @@ def _setting_value(field: str, text: str):
         return text.strip().upper()
     if field == 'banner_manual_items':
         return ', '.join(manual_items(text))
+    if field == 'save_folder':
+        return text.strip().strip('"')
     if isinstance(getattr(Job(), field), bool):
         return folded in (ON, 'on', 'true', '1', 'yes', 'y', '✓', 'x')
     return text
@@ -785,19 +801,75 @@ def read_personal_history(title: str, source='Personal', root: Path | None = Non
         tree = ET.parse(path)
     except ET.ParseError as exc:
         raise ValueError('ไฟล์ History กำลังเปลี่ยนแปลงหรืออ่านไม่ได้ กรุณากด Get Banner อีกครั้ง') from exc
+    def local(element):
+        return element.tag.rsplit('}', 1)[-1]
+
+    # display_order restarts at 1 inside each History folder (folder_code), so sort per folder, as
+    # Lyche's Import History shows them: each folder in folder_group order, then items outside folders.
+    folders, folder_names = {}, {}
+    for info in tree.getroot().iter():
+        if local(info) == 'folder_info':
+            parts = {local(child): (child.text or '').strip() for child in info}
+            code = parts.get('folder_cd', '')
+            folders.setdefault(code, len(folders) + 1)
+            folder_names.setdefault(code, parts.get('folder_name') or code)
     entries = []
     for index, info in enumerate(tree.getroot().iter()):
-        if info.tag.rsplit('}', 1)[-1] != 'tabulation_info':
+        if local(info) != 'tabulation_info':
             continue
-        fields = {child.tag.rsplit('}', 1)[-1]: (child.text or '').strip() for child in info}
+        fields = {local(child): (child.text or '').strip() for child in info}
         name = fields.get('tabulation_name', '')
         code = fields.get('tabulation_cd', '')
         if not name or not code:
             continue
+        folder = fields.get('folder_code', '')
+        group = folders.get(folder, len(folders) + 1) if folder else len(folders) + 2
         order = fields.get('display_order', '')
-        entries.append((int(order) if order.isdigit() else index, index, name))
-    names = list(dict.fromkeys(entry[2] for entry in sorted(entries)))
-    return names, path
+        entries.append((group, int(order) if order.isdigit() else index, index, name, folder))
+    entries.sort()
+    # The same tree as Lyche's Import History: [folder name ('' = outside folders), [names...]]
+    groups = []
+    for group, _, _, name, folder in entries:
+        if not groups or groups[-1][0] != group:
+            groups.append([group, folder_names.get(folder, folder), []])
+        groups[-1][2].append(name)
+    groups = [[label, items] for _, label, items in groups]
+    names = [value for _, choices in history_choices(groups) for value, _, _, _ in choices]
+    return names, path, groups
+
+
+def history_choices(groups):
+    """Dropdown values per folder: [(label, [(value, name, k, total), ...])]. A name saved more than once
+    (in several folders) can still be chosen: outside folders it keeps its name, inside a folder it
+    becomes 'name (folder)'. k = which of the `total` same-name rows it is, in Lyche's list order."""
+    totals = {}
+    for _, items in groups:
+        for name in items:
+            totals[name] = totals.get(name, 0) + 1
+    seen, used, result = {}, set(), []
+    for label, items in groups:
+        choices = []
+        for name in items:
+            k = seen.get(name, 0)
+            seen[name] = k + 1
+            value = name if totals[name] == 1 or not label else f'{name} ({label})'
+            number = 2
+            while value in used:  # the same name twice in one folder
+                value = f'{name} ({label or "นอกโฟลเดอร์"} #{number})'
+                number += 1
+            used.add(value)
+            choices.append((value, name, k, totals[name]))
+        result.append((label, choices))
+    return result
+
+
+def history_choice(value, groups):
+    """(name, k, total) of a dropdown value, or None when the value is not in the History."""
+    for _, choices in history_choices(groups):
+        for choice, name, k, total in choices:
+            if choice == value:
+                return name, k, total
+    return None
 
 
 def from_window(handle: int, source='Personal', last_title: str | None = None):
@@ -2567,18 +2639,32 @@ class Lyche:
         raise RuntimeError('ปิดหน้าต่าง Import History ไม่สำเร็จ')
 
     def load(self, name, source):
+        target, k, total = name, 0, 1
+        if source == 'Personal':  # a name saved in several folders: 'name (folder)' → which same-name row
+            try:
+                from history import history_choice, read_personal_history
+                found = history_choice(name, read_personal_history(f'Lyche-Epoch <{self.project}>')[2])
+            except Exception:
+                found = None
+            if found:
+                target, k, total = found
         dialog = self.history_dialog(source)
         search = self.find(dialog, aid='txtKeyWord')
         self.checkpoint()
-        search.set_edit_text(name)
+        search.set_edit_text(target)
         self.click(self.find(dialog, aid='btnSearch'))
         def exact_row():
-            matches = [row for text, row in self.history_rows(dialog) if text == name]
+            matches = [row for text, row in self.history_rows(dialog) if text == target]
+            if total > 1:  # Lyche lists same-name rows in folder order, as history_choices numbers them
+                if len(matches) > total:
+                    raise ValueError(f'ชื่อ History ซ้ำมากกว่าที่บันทึกไว้: {target}')
+                return matches[k] if len(matches) == total else None
             if len(matches) > 1:
                 raise ValueError(f'ชื่อ History ซ้ำ: {name}')
             return matches[0] if matches else None
         row = self.wait(exact_row, f'Banner {name}')
         self.checkpoint()
+        self.filter_by_us = False  # a newly loaded History brings its own Filter
         row.select()
         self.click(self.find(dialog, aid='rbnSelect'))
         self.wait(lambda: not self.dialog('Tabulation List -'), 'โหลด Banner')
@@ -2964,6 +3050,19 @@ class Lyche:
         Exclude, the row's ->; then AND / OR under each row; Done. Checked: every row's label, Lyche's
         condition text ('1 AND 2 OR 3'), Filter on/off and the expected Base."""
         conditions = parse_filters(expression)
+        if not conditions and not getattr(self, 'filter_by_us', False):
+            # Empty Filter (user request): leave Lyche's Filter as the History has it, without opening
+            # Filter Settings. Only a Filter this run set on the loaded History (an earlier row) is cleared.
+            root = self.main()
+            filter_text = self.text(root, 'lblFilterValue')
+            sample = self.text(root, 'lblSample')
+            digits = re.search(r'([\d,]+)\s+respondents', sample)
+            actual = int(digits.group(1).replace(',', '')) if digits else None
+            if expected_base and actual != int(expected_base):
+                raise RuntimeError(f'Base ไม่ตรง: ต้องการ {expected_base}, อ่านได้ {actual}')
+            note = '' if filter_text.lower() == 'off' else f' · Filter ของ History ใน Lyche: {filter_text}'
+            self.emit('log', text=f'Filter - (ไม่แตะ Filter ใน Lyche){note} | {sample}')
+            return actual
         root = self.settings()
         if self.background:
             # The split button's own Invoke opens Filter Settings (verified live); its drop-down
@@ -3017,6 +3116,7 @@ class Lyche:
             raise RuntimeError('Filter ยังไม่เป็น Off')
         if conditions and filter_text.lower() == 'off':
             raise RuntimeError('Filter ยังไม่เปิดใช้งาน')
+        self.filter_by_us = bool(conditions)
         sample = self.text(root, 'lblSample')
         digits = re.search(r'([\d,]+)\s+respondents', sample)
         actual = int(digits.group(1).replace(',', '')) if digits else None
@@ -6517,7 +6617,7 @@ from contextlib import contextmanager, nullcontext
 import traceback
 from datetime import datetime
 from pathlib import Path
-from core import VERSION, Job, manual_items, manual_requires_sheets, output_name, job_output_name, validate_jobs
+from core import VERSION, Job, manual_items, manual_requires_sheets, output_name, job_output_name, job_folder, validate_jobs
 
 
 _emit_lock = threading.Lock()
@@ -6772,8 +6872,8 @@ def main():
         try:
             from history import from_window
             # The window may have been closed after the last run; its title still names the project.
-            names, path = from_window(config['handle'], config.get('source', 'Personal'), config.get('window_title'))
-            emit('banners', names=names)
+            names, path, groups = from_window(config['handle'], config.get('source', 'Personal'), config.get('window_title'))
+            emit('banners', names=names, groups=groups)
             emit('log', text=f'อ่าน Personal History จากไฟล์โดยไม่ใช้เมาส์: {path.name}')
             emit('done')
         except Exception as exc:
@@ -6865,7 +6965,7 @@ def main():
                         emit('log', text=f'ปิดหน้าต่าง Cross Tabulation ไม่สำเร็จ: {exc}')
         elif config['action'] == 'run':
             jobs = [Job(**job) for job in config['jobs']]
-            folder = Path(config['folder'])
+            folder = Path(config['folder']) if config.get('folder') else None
             validate_jobs(jobs, folder)
             # Post-processing of row N runs in a child process while Lyche already works on row N+1.
             if any(job.status != 'OK' and (job.total_na or job.del_sig or job.cut_percent) for job in jobs):
@@ -6888,7 +6988,7 @@ def main():
                         loaded = wanted
                     base = bot.set_filter(job.filter, job.base)
                     emit('status', id=job.id, status='กำลังรัน', detail='Tabulate / Export')
-                    path = folder / job_output_name(job)
+                    path = job_folder(job, folder) / job_output_name(job)
                     # Multiple Manual Banner variables still require Analysis Axis export.
                     bot.run_export(path, one_sheet=job.export_mode == 'onesheet' and not manual_requires_sheets(vars(job)))
                     detail = f'Saved | {path}'
@@ -7151,7 +7251,7 @@ def saved_timeout(data):
 # Per-row settings kept on the row's column-0 item: the Steps, plus Banner Manual (its own column/dialog).
 MANUAL_KEYS =('banner_manual', 'banner_manual_items')
 POST_KEYS = ('total_na', 'total_na_empty_rows', 'del_sig', 'del_sig_groups', 'del_sig_mode', 'del_sig_beside',
-             'cut_percent', 'cut_percent_mode', 'export_mode', 'report_type') + MANUAL_KEYS
+             'cut_percent', 'cut_percent_mode', 'export_mode', 'report_type', 'save_folder') + MANUAL_KEYS
 CUT_MODES = (('both', 'N + %'), ('count', 'N Only'), ('percent', '% Only'))
 EXPORT_MODES = (('sheets', 'แยกชีท'), ('onesheet', 'One Sheet'))
 
@@ -7215,7 +7315,10 @@ def post_summary(post):
         parts.append(dict(CUT_MODES).get(post.get('cut_percent_mode'), 'N + %'))
     if export_mode(post) == 'onesheet':
         parts.append('Export One Sheet')
-    return ' + '.join(parts) or 'Off'
+    summary = ' + '.join(parts) or 'Off'
+    if (post.get('save_folder') or '').strip():
+        summary += '\nโฟลเดอร์บันทึก: ' + post['save_folder'].strip()
+    return summary
 
 
 def sheet_layout(dialog, width):
@@ -7442,6 +7545,36 @@ class PostProcessDialog(QDialog):
             self.export_radios['onesheet'].setToolTip('One Sheet ใช้ได้เมื่อ Banner Manual มีเพียง 1 ตัวแปร')
         layout.addWidget(export_card)
 
+        # Save folder of this row (not a Step): empty = the main output folder at the bottom of the window.
+        folder_card = QFrame()
+        folder_card.setStyleSheet(card_style)
+        folder_box = QVBoxLayout(folder_card)
+        folder_box.setContentsMargins(16, 10, 16, 12)
+        folder_box.setSpacing(8)
+        folder_row = QHBoxLayout()
+        folder_row.setSpacing(10)
+        folder_label = QLabel('โฟลเดอร์บันทึก')
+        folder_label.setStyleSheet('font-size: 15px; font-weight: 700;')
+        folder_row.addWidget(folder_label)
+        folder_row.addStretch(1)
+        self.save_folder = QLineEdit(settings.get('save_folder', ''))
+        self.save_folder.setPlaceholderText('ว่าง = ใช้โฟลเดอร์ผลลัพธ์หลัก (ด้านล่างของหน้าจอ)')
+        self.save_folder.setToolTip('บันทึกไฟล์ของแถวนี้ลงโฟลเดอร์นี้แทนโฟลเดอร์ผลลัพธ์หลัก')
+        browse = QPushButton('เลือก…', self)
+        browse.setObjectName('secondary')
+        browse.setCursor(Qt.PointingHandCursor)
+        browse.clicked.connect(self.choose_save_folder)
+        folder_row.addWidget(browse)
+        clear = QPushButton('ล้าง', self)
+        clear.setObjectName('secondary')
+        clear.setCursor(Qt.PointingHandCursor)
+        clear.setToolTip('กลับไปใช้โฟลเดอร์ผลลัพธ์หลัก')
+        clear.clicked.connect(self.save_folder.clear)
+        folder_row.addWidget(clear)
+        folder_box.addLayout(folder_row)
+        folder_box.addWidget(self.save_folder)
+        layout.addWidget(folder_card)
+
         self.message = QLabel('')
         self.message.setStyleSheet('color: #c62828; font-size: 12px;')
         self.message.hide()
@@ -7462,9 +7595,24 @@ class PostProcessDialog(QDialog):
                 'del_sig_beside': self.sig_beside.isChecked(),
                 'cut_percent': self.cut_percent.isChecked(),
                 'cut_percent_mode': next(k for k, r in self.cut_radios.items() if r.isChecked()),
-                'export_mode': next(k for k, r in self.export_radios.items() if r.isChecked())}
+                'export_mode': next(k for k, r in self.export_radios.items() if r.isChecked()),
+                'save_folder': self.save_folder.text().strip().strip('"')}
+
+    def choose_save_folder(self):
+        main = getattr(self.parent(), 'folder', None)
+        start = self.save_folder.text().strip() or (main.text().strip() if isinstance(main, QLineEdit) else '')
+        folder = QFileDialog.getExistingDirectory(self, 'โฟลเดอร์บันทึกของแถวนี้', start)
+        if folder:
+            self.save_folder.setText(str(Path(folder)))
 
     def accept(self):
+        folder = self.save_folder.text().strip().strip('"')
+        if folder and not Path(folder).is_dir():
+            self.message.setText(f'ไม่พบโฟลเดอร์บันทึก: {folder}')
+            self.message.show()
+            self.save_folder.setFocus()
+            self.apply_all = False
+            return
         if self.del_sig.isChecked() and not re.search(r'[A-Za-z]', self.sig_groups.text()):
             self.message.setText('เปิด Del Sig แล้ว กรุณาใส่กลุ่ม Sig เช่น ABCDEF,GHIJKL')
             self.message.show()
@@ -8301,6 +8449,78 @@ class HiddenTextDelegate(QStyledItemDelegate):
 
 
 QUEUE_CHECK_ROLE = Qt.UserRole + 5
+BANNER_INDENT_ROLE = Qt.UserRole + 30
+
+
+class BannerTreeDelegate(QStyledItemDelegate):
+    """Banner dropdown: names inside a History folder are indented under their folder, as in Lyche."""
+    def paint(self, painter, option, index):
+        indent = index.data(BANNER_INDENT_ROLE)
+        if indent:
+            option = option.__class__(option)
+            option.rect = option.rect.adjusted(indent, 0, 0, 0)
+        super().paint(painter, option, index)
+
+
+_FOLDER_ICON = None
+
+
+def folder_icon():
+    """A yellow folder like Lyche's Import History (drawn, so it looks the same on every machine)."""
+    global _FOLDER_ICON
+    if _FOLDER_ICON is None:
+        from PySide6.QtGui import QLinearGradient, QPixmap
+        pixmap = QPixmap(36, 36)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor('#c9921a'), 1.6))
+        painter.setBrush(QColor('#f2b632'))
+        painter.drawRoundedRect(3, 7, 15, 8, 2.5, 2.5)  # tab
+        painter.drawRoundedRect(3, 10, 30, 20, 3, 3)  # back
+        front = QLinearGradient(0, 14, 0, 30)
+        front.setColorAt(0, QColor('#ffe28a'))
+        front.setColorAt(1, QColor('#f7c544'))
+        painter.setBrush(front)
+        painter.drawRoundedRect(3, 14, 30, 16, 3, 3)  # front
+        painter.end()
+        _FOLDER_ICON = QIcon()
+        for mode in (QIcon.Normal, QIcon.Disabled):  # folder rows are disabled: keep the colour
+            _FOLDER_ICON.addPixmap(pixmap, mode)
+    return _FOLDER_ICON
+
+
+def fill_banner_combo(combo, names, groups):
+    """Banner choices; with Personal History folders, show folder rows (not selectable) like Lyche."""
+    from history import history_choices
+    combo.clear()
+    combo.setCompleter(None)
+    if not any(label for label, _ in groups or []):
+        combo.addItems(names)
+    else:
+        if not isinstance(combo.itemDelegate(), BannerTreeDelegate):
+            combo.setItemDelegate(BannerTreeDelegate(combo))
+            combo.view().setIconSize(QSize(20, 20))
+        model = combo.model()
+        for label, choices in history_choices(groups):
+            if label:
+                header = QStandardItem(folder_icon(), label)
+                header.setFlags(Qt.NoItemFlags)  # a folder is shown, never chosen (also skipped by arrow keys)
+                font = header.font()
+                font.setBold(True)
+                header.setFont(font)
+                header.setForeground(QColor('#1e2a44'))
+                model.appendRow(header)
+            for value, _, _, total in choices:
+                item = QStandardItem(value)
+                item.setData(24 if label else 0, BANNER_INDENT_ROLE)
+                if total > 1:
+                    item.setToolTip(f'ชื่อนี้มี {total} ที่ใน Personal History · วงเล็บบอกโฟลเดอร์')
+                model.appendRow(item)
+    completer = QCompleter(names, combo)  # type-ahead offers Banner names only, never folder names
+    completer.setCaseSensitivity(Qt.CaseInsensitive)
+    completer.setCompletionMode(QCompleter.InlineCompletion)
+    combo.setCompleter(completer)
 
 
 class StepDelegate(QStyledItemDelegate):
@@ -8653,6 +8873,7 @@ class App(MacWindowMixin, QMainWindow):
         self.resize(1210, 820)
         self.setMinimumSize(980, 660)
         self.banner_names = []
+        self.banner_groups = []
         self.busy = False
         self.process = None
         self.buffer = ''
@@ -8975,13 +9196,13 @@ class App(MacWindowMixin, QMainWindow):
         if not self.busy and self.window_combo.currentData():  # Personal = file read, Shared = Lyche list
             QTimer.singleShot(0, self.get_banners)
 
-    def update_banner_choices(self, names):
+    def update_banner_choices(self, names, groups=None):
         self.banner_names = list(names)
+        self.banner_groups = list(groups or [])
         current = self.banner.currentText()
         self.banner.blockSignals(True)
-        self.banner.clear()
-        self.banner.addItems(self.banner_names)
-        self.banner.setCurrentIndex(0 if names else -1)
+        fill_banner_combo(self.banner, self.banner_names, self.banner_groups)
+        self.banner.setCurrentIndex(self.banner.findText(names[0]) if names else -1)
         if current in names:
             self.banner.setCurrentText(current)
         self.banner.blockSignals(False)
@@ -8991,8 +9212,7 @@ class App(MacWindowMixin, QMainWindow):
                 continue
             value = self.table.item(row, 0).text()
             combo.blockSignals(True)
-            combo.clear()
-            combo.addItems(self.banner_names)
+            fill_banner_combo(combo, self.banner_names, self.banner_groups)
             combo.setCurrentText(value)
             combo.blockSignals(False)
 
@@ -9039,7 +9259,7 @@ class App(MacWindowMixin, QMainWindow):
         combo = StyledComboBox(self.table)
         combo.setEditable(True)
         combo.setInsertPolicy(QComboBox.NoInsert)
-        combo.addItems(self.banner_names)
+        fill_banner_combo(combo, self.banner_names, self.banner_groups)
         combo.setCurrentText(job.history)
         combo.lineEdit().setPlaceholderText('เลือก Banner ▾')
         combo.lineEdit().installEventFilter(self)  # double-click the Banner → post-processing settings
@@ -9533,7 +9753,7 @@ class App(MacWindowMixin, QMainWindow):
                 sheet.add_data_validation(rule)
                 for field in fields:
                     rule.add(f'{columns[field]}2:{columns[field]}{last}')
-            widths = {'history': 16, 'banner_manual_items': 22, 'output': 26, 'filter': 18, 'base': 8, 'del_sig_groups': 26,
+            widths = {'history': 16, 'banner_manual_items': 22, 'output': 26, 'filter': 18, 'base': 8, 'save_folder': 30, 'del_sig_groups': 26,
                       'del_sig_mode': 17, 'del_sig_beside': 13, 'cut_percent_mode': 13, 'export_mode': 13,
                       'สถานะ': 11, 'รายละเอียด': 60}
             for key, letter in columns.items():
@@ -9652,9 +9872,8 @@ class App(MacWindowMixin, QMainWindow):
                     if check:
                         field = 'Banner Manual' if column == MANUAL_COLUMN else 'Filter'
                         raise ValueError(f'แถว {row + 1} · {field}: {check["message"]}')
-            if not self.folder.text().strip():
-                raise ValueError('ยังไม่ได้เลือกโฟลเดอร์ผลลัพธ์')
-            validate_jobs(self.jobs(), Path(self.folder.text().strip()))
+            main = self.folder.text().strip()
+            validate_jobs(self.jobs(), Path(main) if main else None)
             if notify:
                 self.write_log('ตรวจคิวผ่าน: ชื่อไฟล์ / Filter / Base / ไฟล์ซ้ำ')
             return True
@@ -9981,7 +10200,7 @@ class App(MacWindowMixin, QMainWindow):
             elif kind == 'items_checked':
                 self.check_results = event['results']
             elif kind == 'banners':
-                self.update_banner_choices(event['names'])
+                self.update_banner_choices(event['names'], event.get('groups'))
                 if event.get('raise_app'):
                     QTimer.singleShot(0, self.bring_to_front)
                 if not self.table.rowCount():
