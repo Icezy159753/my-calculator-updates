@@ -786,38 +786,33 @@ def project_code(title: str) -> str:
     return match.group(1)
 
 
-def read_personal_history(title: str, source='Personal', root: Path | None = None):
+def _personal_entries(title: str, source='Personal', root: Path | None = None):
+    """Personal History rows in Lyche's Import History order: (path, [(group, order, index, name, folder, cd)],
+    {folder code: folder name})."""
     if source != 'Personal':
         raise ValueError('การดึงเบื้องหลังรองรับ Personal History ในเครื่องนี้เท่านั้น ยังไม่มีแหล่งข้อมูล Shared ที่ยืนยันได้')
-    if root is None:
-        appdata = os.environ.get('APPDATA')
-        if not appdata:
-            raise ValueError('ไม่พบโฟลเดอร์ AppData ของผู้ใช้')
-        root = Path(appdata) / 'Intage' / 'LycheEpoch' / 'result'
-    path = root / project_code(title) / 'PersonalTabulationList.xml'
+    path = _project_dir(title, root) / 'PersonalTabulationList.xml'
     if not path.is_file():
         raise FileNotFoundError('ยังไม่พบ Personal History ที่บันทึกไว้ของโปรเจกต์นี้ กรุณาบันทึก History ใน Lyche แล้วกด Get Banner ใหม่')
     try:
         tree = ET.parse(path)
     except ET.ParseError as exc:
         raise ValueError('ไฟล์ History กำลังเปลี่ยนแปลงหรืออ่านไม่ได้ กรุณากด Get Banner อีกครั้ง') from exc
-    def local(element):
-        return element.tag.rsplit('}', 1)[-1]
 
     # display_order restarts at 1 inside each History folder (folder_code), so sort per folder, as
     # Lyche's Import History shows them: each folder in folder_group order, then items outside folders.
     folders, folder_names = {}, {}
     for info in tree.getroot().iter():
-        if local(info) == 'folder_info':
-            parts = {local(child): (child.text or '').strip() for child in info}
+        if _local(info) == 'folder_info':
+            parts = {_local(child): (child.text or '').strip() for child in info}
             code = parts.get('folder_cd', '')
             folders.setdefault(code, len(folders) + 1)
             folder_names.setdefault(code, parts.get('folder_name') or code)
     entries = []
     for index, info in enumerate(tree.getroot().iter()):
-        if local(info) != 'tabulation_info':
+        if _local(info) != 'tabulation_info':
             continue
-        fields = {local(child): (child.text or '').strip() for child in info}
+        fields = {_local(child): (child.text or '').strip() for child in info}
         name = fields.get('tabulation_name', '')
         code = fields.get('tabulation_cd', '')
         if not name or not code:
@@ -825,17 +820,80 @@ def read_personal_history(title: str, source='Personal', root: Path | None = Non
         folder = fields.get('folder_code', '')
         group = folders.get(folder, len(folders) + 1) if folder else len(folders) + 2
         order = fields.get('display_order', '')
-        entries.append((group, int(order) if order.isdigit() else index, index, name, folder))
+        entries.append((group, int(order) if order.isdigit() else index, index, name, folder, code))
     entries.sort()
-    # The same tree as Lyche's Import History: [folder name ('' = outside folders), [names...]]
+    return path, entries, folder_names
+
+
+def _local(element):
+    return element.tag.rsplit('}', 1)[-1]
+
+
+def _project_dir(title, root=None):
+    if root is None:
+        appdata = os.environ.get('APPDATA')
+        if not appdata:
+            raise ValueError('ไม่พบโฟลเดอร์ AppData ของผู้ใช้')
+        root = Path(appdata) / 'Intage' / 'LycheEpoch' / 'result'
+    return root / project_code(title)
+
+
+def _entry_groups(entries, folder_names):
     groups = []
-    for group, _, _, name, folder in entries:
+    for group, _, _, name, folder, _ in entries:
         if not groups or groups[-1][0] != group:
             groups.append([group, folder_names.get(folder, folder), []])
         groups[-1][2].append(name)
-    groups = [[label, items] for _, label, items in groups]
+    return [[label, items] for _, label, items in groups]
+
+
+def read_personal_history(title: str, source='Personal', root: Path | None = None):
+    path, entries, folder_names = _personal_entries(title, source, root)
+    # The same tree as Lyche's Import History: [folder name ('' = outside folders), [names...]]
+    groups = _entry_groups(entries, folder_names)
     names = [value for _, choices in history_choices(groups) for value, _, _, _ in choices]
     return names, path, groups
+
+
+def read_history_filter(title: str, value: str, root: Path | None = None):
+    """The Filter saved with a Personal History (its TabulationCondition.xml), or None when `value` is not
+    one of the project's Histories. Lyche stores variables as question codes (ACD…): `known` maps the codes
+    this project's saved tables name (TabulationItems.xml); the others are read from Lyche once."""
+    path, entries, folder_names = _personal_entries(title, 'Personal', root)
+    values = [v for _, choices in history_choices(_entry_groups(entries, folder_names)) for v, _, _, _ in choices]
+    cd = dict(zip(values, (entry[5] for entry in entries))).get(value)
+    if not cd:
+        return None
+    project = path.parent
+    conditions, priority = [], ''
+    file = project / cd / 'TabulationCondition.xml'
+    if file.is_file():
+        for selection in ET.parse(file).getroot().iter():
+            if _local(selection) != 'selection':
+                continue
+            priority = selection.get('selection_priority', '')
+            rows = [x for x in selection.iter() if _local(x) == 'selection_condition']
+            rows.sort(key=lambda x: int(x.get('item_order', '0') or 0))
+            for row in rows:
+                question = next((x for x in row if x.get('question_cd')), None)
+                kind = (question.get('condition_type', '') if question is not None else '').casefold()
+                conditions.append({
+                    'acd': question.get('question_cd', '') if question is not None else '',
+                    'codes': [x.get('category_id', '') for x in row.iter() if _local(x) == 'category'],
+                    'exclude': 'not' in kind or 'exclude' in kind,
+                    'join': {'and': 'AND', 'or': 'OR'}.get(row.get('concatenation', '').casefold(), ''),
+                    'supported': row.get('item_type') == 'Question' and question is not None
+                                 and kind.endswith(('equal', 'include', 'exclude'))})
+            break
+    known = {}
+    for items in project.glob('*/TabulationItems.xml'):
+        try:
+            for element in ET.parse(items).getroot().iter():
+                if element.get('question_cd') and element.get('question_id'):
+                    known[element.get('question_cd')] = element.get('question_id')
+        except ET.ParseError:
+            continue
+    return {'cd': cd, 'conditions': conditions, 'priority': priority, 'known': known, 'project': project.name}
 
 
 def history_choices(groups):
@@ -1232,7 +1290,7 @@ from pywinauto.uia_element_info import UIAElementInfo
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError
 import win32gui
 import win32process
-from core import VARIABLE, parse_filters
+from core import MAX_FILTER_ROWS, VARIABLE, parse_filters
 
 
 class Stopped(Exception):
@@ -2664,7 +2722,8 @@ class Lyche:
             return matches[0] if matches else None
         row = self.wait(exact_row, f'Banner {name}')
         self.checkpoint()
-        self.filter_by_us = False  # a newly loaded History brings its own Filter
+        self.filter_added = False  # a newly loaded History brings its own Filter (counted at the next set_filter)
+        self.kept_rows = None  # History Filter rows Lyche already had (counted at the next set_filter)
         row.select()
         self.click(self.find(dialog, aid='rbnSelect'))
         self.wait(lambda: not self.dialog('Tabulation List -'), 'โหลด Banner')
@@ -3045,12 +3104,14 @@ class Lyche:
         self.emit('log', text=f'เลือก {value} (เบื้องหลัง — ตรวจจากป้ายเงื่อนไขหลังเพิ่ม)')
 
     def set_filter(self, expression, expected_base=''):
-        """Filter Condition Settings as a user would: clear every row, then per condition (row 1, 2, …):
-        search the variable, select its codes in Category (several codes = multi-select), Include /
-        Exclude, the row's ->; then AND / OR under each row; Done. Checked: every row's label, Lyche's
-        condition text ('1 AND 2 OR 3'), Filter on/off and the expected Base."""
+        """Filter Condition Settings as a user would. The loaded History's own Filter rows stay (user request
+        2026-12-17): the queue's conditions go in the empty rows after them, joined to them with AND. Rows
+        an earlier queue row added are cleared first. Per condition: search the variable, select its codes in
+        Category (several codes = multi-select), Include / Exclude, the row's ->; then AND / OR under each
+        row; Done. Checked: every row's label, Lyche's condition text ('1 AND 2 OR 3'), Filter on/off and
+        the expected Base."""
         conditions = parse_filters(expression)
-        if not conditions and not getattr(self, 'filter_by_us', False):
+        if not conditions and not getattr(self, 'filter_added', False):
             # Empty Filter (user request): leave Lyche's Filter as the History has it, without opening
             # Filter Settings. Only a Filter this run set on the loaded History (an earlier row) is cleared.
             root = self.main()
@@ -3073,23 +3134,53 @@ class Lyche:
         else:
             self.menu('cmbFilter', 'Filter Settings')
         dialog = self.wait(lambda: self.dialog('Filter Condition Settings'), 'หน้าต่าง Filter')
-        # Clear every existing row before selecting a new condition.
+        if getattr(self, 'kept_rows', None) is None:
+            # First Filter since the History was loaded: its own (filled) rows come first, from row 1.
+            self.kept_rows = 0
+            for button in self.all(dialog, aid='btnClear'):
+                if not button.is_enabled():
+                    break
+                self.kept_rows += 1
+            # The History's own priority ('1 AND 2', '(1 OR 2) AND 3'; empty for one row)
+            text = ' '.join(self.find(dialog, aid='txtCondition').iface_value.CurrentValue.split())
+            self.kept_priority = text or ' AND '.join(str(i + 1) for i in range(self.kept_rows))
+            if self.kept_rows:
+                self.emit('log', text=f'History มี Filter {self.kept_rows} แถว · คงไว้ แล้วใส่ Filter ของคิวต่อจากแถว {self.kept_rows + 1}')
+        base = self.kept_rows
+        if base + len(conditions) > MAX_FILTER_ROWS:
+            raise RuntimeError(f'Filter ของ History ({base} แถว) รวมกับของคิว ({len(conditions)}) เกิน {MAX_FILTER_ROWS} แถวของ Lyche')
+        # Clear the rows after the History's (an earlier queue row's conditions), never the History's own.
         for index, button in enumerate(self.all(dialog, aid='btnClear')):
-            if button.is_enabled():
+            if index >= base and button.is_enabled():
                 # rows below the first few are outside the dialog's visible area: Invoke, not a mouse click
                 (self.click if index < 6 else self.press)(button)
-        if any(x.is_enabled() for x in self.all(dialog, aid='btnClear')):
+        if any(x.is_enabled() for x in self.all(dialog, aid='btnClear')[base:]):
             raise RuntimeError('ล้าง Filter เดิมไม่สำเร็จ')
         for index, item in enumerate(conditions):
-            self.filter_row(dialog, index, item)
-        for index, item in enumerate(conditions[:-1]):  # AND / OR become usable once the next row is set
+            self.filter_row(dialog, base + index, item)
+        # AND / OR under each row become usable once the next row is set; the History's last row joins ours with AND.
+        joins = ([(base - 1, 'AND')] if base and conditions else []) + \
+                [(base + index, item['join']) for index, item in enumerate(conditions[:-1])]
+        for index, join in joins:
             box = self.all(dialog, aid='btnSelect')[index].parent()
-            radio = self.find(box, aid='rdoOr' if item['join'] == 'OR' else 'rdoAnd')
+            radio = self.find(box, aid='rdoOr' if join == 'OR' else 'rdoAnd')
             self.checkpoint()
             if not radio.iface_selection_item.CurrentIsSelected:
                 radio.iface_selection_item.Select()
-        if len(conditions) > 1:
-            want = ' '.join(f"{i + 1} {c['join']}" if c['join'] else str(i + 1) for i, c in enumerate(conditions))
+        ours = ' '.join(f"{base + i + 1} {c['join']}" if c['join'] else str(base + i + 1) for i, c in enumerate(conditions))
+        want = ours if len(conditions) > 1 else ''
+        if base:
+            # Lyche works left to right, so 'History AND 2 OR 3' would be (History AND 2) OR 3: the queue's part
+            # goes in brackets when it has an OR. Appended last, the AND applies to the whole History part
+            # (brackets in it included). Typed into the condition box (verified live: 1 AND (2 OR 3) → 168).
+            if any(c['join'] == 'OR' for c in conditions[:-1]):
+                ours = f'({ours})'
+            want = f'{self.kept_priority} AND {ours}' if conditions else self.kept_priority if base > 1 else ''
+            box = self.find(dialog, aid='txtCondition')
+            if want and ' '.join(box.iface_value.CurrentValue.split()).upper() != want.upper():
+                self.checkpoint()
+                box.iface_value.SetValue(want)
+        if want:
             def joined():
                 text = ' '.join(self.find(dialog, aid='txtCondition').iface_value.CurrentValue.split())
                 return text.upper() == want.upper() or None
@@ -3112,11 +3203,11 @@ class Lyche:
         self.wait(done, 'Done Filter')
         root = self.main()
         filter_text = self.text(root, 'lblFilterValue')
-        if not conditions and filter_text.lower() != 'off':
+        if not conditions and not base and filter_text.lower() != 'off':
             raise RuntimeError('Filter ยังไม่เป็น Off')
-        if conditions and filter_text.lower() == 'off':
+        if (conditions or base) and filter_text.lower() == 'off':
             raise RuntimeError('Filter ยังไม่เปิดใช้งาน')
-        self.filter_by_us = bool(conditions)
+        self.filter_added = bool(conditions)
         sample = self.text(root, 'lblSample')
         digits = re.search(r'([\d,]+)\s+respondents', sample)
         actual = int(digits.group(1).replace(',', '')) if digits else None
@@ -3124,6 +3215,37 @@ class Lyche:
             raise RuntimeError(f'Base ไม่ตรง: ต้องการ {expected_base}, อ่านได้ {actual}')
         self.emit('log', text=f'Filter {expression or "-"} | {sample}')
         return actual  # respondents after the filter (shown as the row's Base)
+
+    def read_filter_names(self):
+        """Variable names of the loaded History's Filter rows, in row order, read from Filter Condition
+        Settings (each row's label starts with the variable name, e.g. 'N_QTREND Time-Series =…').
+        The dialog is closed with Done and nothing changed, so the History's Filter stays as it was."""
+        root = self.settings()
+        if self.background:
+            if self.hider:
+                self.hider.burst()
+            self.find(root, aid='cmbFilter').iface_invoke.Invoke()
+        else:
+            self.menu('cmbFilter', 'Filter Settings')
+        dialog = self.wait(lambda: self.dialog('Filter Condition Settings'), 'หน้าต่าง Filter')
+        try:
+            def labels():
+                found = []
+                for arrow in self.all(dialog, aid='btnSelect'):
+                    box = arrow.parent()
+                    clear = self.find(box, aid='btnClear', required=False)
+                    if not clear or not clear.is_enabled():
+                        break  # filled rows come first, from row 1
+                    found.append(self.text(box, 'superLabel'))
+                return found if found and all(found) else None
+            try:
+                found = self.wait(labels, 'ป้าย Filter ของ History', 5)
+            except TimeoutError:
+                found = []
+            return [label.split()[0] if label.split() else '' for label in found]
+        finally:
+            self.click(self.find(dialog, aid='rbnOK'))
+            self.wait(lambda: not self.dialog('Filter Condition Settings'), 'ปิดหน้าต่าง Filter', 60)
 
     @staticmethod
     def add_to_selection(item):
@@ -6942,6 +7064,12 @@ def main():
         elif config['action'] == 'load':
             with bot.background_session():
                 bot.load(config['banner'], source)
+        elif config['action'] == 'history_filter':
+            # Names for the History Filter's question codes: load the History, read its Filter rows.
+            with bot.background_session():
+                bot.load(config['banner'], source)
+                names = bot.read_filter_names()
+            emit('history_filter', names=names)
         elif config['action'] in ('check_items', 'items'):
             # These UIA reads open no dialogs. On a window the user has open they run without
             # parking, focus guard or sound muting; only the Cross Tabulation window gets
@@ -8205,9 +8333,10 @@ class FilterDialog(VariableSearch, QDialog):
     Lyche's 30), each a variable, Include / Exclude and its codes (1, 1-5 or 1-5,7 = several categories
     selected together), AND / OR under each row. The variable box searches Lyche's item list (code or
     label). The run fills Lyche's rows in the same order; without brackets Lyche works left to right."""
-    def __init__(self, parent, name, text, items_provider=None):
+    def __init__(self, parent, name, text, items_provider=None, history=None, read_history_names=None):
         super().__init__(parent)
         self.apply_all = False
+        self.read_history_names = read_history_names
         layout = sheet_layout(self, 680)
         heading = QLabel('Filter')
         heading.setStyleSheet('font-size: 19px; font-weight: 700; color: #1b3fd0;')
@@ -8217,6 +8346,7 @@ class FilterDialog(VariableSearch, QDialog):
         target.setStyleSheet('color: #5f6f8a;')
         target.setWordWrap(True)
         layout.addWidget(target)
+        self.history_box(layout)
         self.init_variable_search(layout, items_provider)
 
         card = QFrame()
@@ -8271,7 +8401,75 @@ class FilterDialog(VariableSearch, QDialog):
         for _ in range(7):
             self.add_row()
         self.fill(conditions)
+        self.set_history(history)
         self.load_items()
+
+    def history_box(self, layout):
+        """The Filter saved with the row's History in Lyche (user request): shown for reference. The run keeps
+        those rows in Lyche and adds this dialog's conditions in the empty rows after them, joined with AND."""
+        self.history_frame = QFrame()
+        self.history_frame.setObjectName('historyFilter')
+        self.history_frame.setStyleSheet('QFrame#historyFilter { background: #fff8e6; border: 1px solid #f0d58a; border-radius: 12px; } '
+                                         'QLabel { border: none; background: transparent; }')
+        box = QVBoxLayout(self.history_frame)
+        box.setContentsMargins(14, 10, 14, 10)
+        box.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        title = QLabel('Filter ที่บันทึกไว้ใน History ของ Lyche')
+        title.setStyleSheet('color: #7a5300; font-size: 12px; font-weight: 700;')
+        top.addWidget(title)
+        top.addStretch(1)
+        self.history_read = QPushButton('อ่านชื่อตัวแปรจาก Lyche', self)
+        self.history_read.setObjectName('secondary')
+        self.history_read.setCursor(Qt.PointingHandCursor)
+        self.history_read.setToolTip('โหลด History นี้ใน Lyche เบื้องหลัง เปิด Filter Settings อ่านชื่อตัวแปร แล้วปิดโดยไม่เปลี่ยนอะไร')
+        self.history_read.clicked.connect(self.request_history_names)
+        top.addWidget(self.history_read)
+        box.addLayout(top)
+        self.history_text = QLabel('')
+        self.history_text.setWordWrap(True)
+        self.history_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.history_text.setStyleSheet('color: #1e2a44; font-size: 14px; font-weight: 600;')
+        box.addWidget(self.history_text)
+        self.history_note = QLabel('')
+        self.history_note.setWordWrap(True)
+        self.history_note.setStyleSheet('color: #7a5300; font-size: 12px;')
+        box.addWidget(self.history_note)
+        self.history_frame.hide()
+        layout.addWidget(self.history_frame)
+
+    def set_history(self, history):
+        """history: {'conditions': parse_filters()-style items (variable may be a question code), 'unknown':
+        [codes without a name], 'note': text} or None (not a Personal History: nothing to show)."""
+        if not history:
+            self.history_frame.hide()
+            return
+        self.history_frame.show()
+        conditions = history.get('conditions') or []
+        unknown = history.get('unknown') or []
+        if not conditions:
+            self.history_text.setText('-  (History นี้ไม่ได้ตั้ง Filter ไว้)')
+        else:
+            self.history_text.setText(format_filter(conditions))
+        notes = [history['note']] if history.get('note') else []
+        if unknown:
+            notes.append(f'ยังไม่รู้ชื่อตัวแปรของรหัส {", ".join(unknown)} · กด “อ่านชื่อตัวแปรจาก Lyche” (ทำครั้งเดียว โปรแกรมจำไว้)')
+        if conditions:
+            kept = 'แถว 1' if len(conditions) == 1 else f'แถว 1–{len(conditions)}'
+            notes.append(f'ตอนรัน Filter นี้คงอยู่ที่{kept} ใน Lyche · เงื่อนไขที่ตั้งด้านล่าง'
+                         f' จะใส่ต่อที่แถว {len(conditions) + 1} เป็นต้นไป เชื่อมด้วย AND (ไม่ต้องใส่ของ History ซ้ำ)')
+        self.history_note.setText('\n'.join(notes))
+        self.history_read.setVisible(bool(unknown) and self.read_history_names is not None)
+        self.history_read.setEnabled(True)
+        self.history_read.setText('อ่านชื่อตัวแปรจาก Lyche')
+
+    def request_history_names(self):
+        self.history_read.setEnabled(False)
+        self.history_read.setText('กำลังอ่านจาก Lyche…')
+        if not self.read_history_names(self):
+            self.history_read.setEnabled(True)
+            self.history_read.setText('อ่านชื่อตัวแปรจาก Lyche')
 
     def fill(self, conditions):
         """Put parse_filters() conditions into the rows (more rows when needed, the rest cleared)."""
@@ -9416,8 +9614,14 @@ class App(MacWindowMixin, QMainWindow):
         try:
             item = self.table.item(row, 2)
             name = self.table.item(row, 1).text() or self.table.item(row, 0).text() or f'แถว {row + 1}'
-            dialog = FilterDialog(self, name, item.text(), self.variable_items)
-            if dialog.exec() != QDialog.Accepted:
+            history = self.table.item(row, 0).text().strip()
+            dialog = FilterDialog(self, name, item.text(), self.variable_items, self.history_filter(history),
+                                  lambda target, value=history: self.read_history_filter_names(value, target))
+            try:
+                accepted = dialog.exec() == QDialog.Accepted
+            finally:
+                self.history_filter_request = None
+            if not accepted:
                 return
             text = dialog.expression
             if text != item.text():
@@ -9425,6 +9629,80 @@ class App(MacWindowMixin, QMainWindow):
             item.setToolTip(f'Filter: {text}\nคลิกเพื่อตั้งค่า Filter')
         finally:
             self._editing_post = False
+
+    def filter_names_file(self, project):
+        return DATA / 'filter-names' / (re.sub(r'[^\w.-]+', '_', project) + '.json')
+
+    def history_filter(self, value):
+        """The Filter saved with Personal History `value`, for FilterDialog.set_history (None: nothing to show)."""
+        if not value or self.source.currentText() != 'Personal' or not self.window_combo.currentText():
+            return None
+        try:
+            from history import read_history_filter
+            data = read_history_filter(self.window_combo.currentText(), value)
+        except Exception:
+            return None
+        if data is None:
+            return None
+        try:
+            cached = json.loads(self.filter_names_file(data['project']).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            cached = {}
+        names = {**data['known'], **cached}
+        conditions, unknown = [], []
+        for item in data['conditions']:
+            name = names.get(item['acd'])
+            if not name and item['acd'] not in unknown:
+                unknown.append(item['acd'])
+            conditions.append({'variable': name or item['acd'], 'condition': 'Exclude' if item['exclude'] else 'Include',
+                               'codes': item['codes'], 'join': item['join']})
+        note = f'History ใช้วงเล็บ: {data["priority"]}' if '(' in data['priority'] else ''
+        if not all(item['supported'] and item['codes'] for item in data['conditions']):
+            note = ' · '.join(filter(None, [note, 'บางเงื่อนไขเป็นแบบพิเศษ ดูรายละเอียดใน Filter Settings ของ Lyche']))
+        return {'conditions': conditions, 'unknown': unknown, 'note': note,
+                'project': data['project'], 'codes': [item['acd'] for item in data['conditions']]}
+
+    def read_history_filter_names(self, value, dialog):
+        """Load History `value` in Lyche (background) and read its Filter rows' variable names; remembered per
+        project, so the dialog then shows names without Lyche. Returns False when it could not start."""
+        if self.busy:
+            syntax_note(dialog, 'โปรแกรมกำลังทำงานอื่นอยู่ ลองใหม่อีกครั้งเมื่อเสร็จ', ok=False)
+            return False
+        self.history_filter_request = (value, dialog)
+        self.history_filter_names, self.check_error = None, ''
+        self.launch('history_filter', banner=value, source='Personal')
+        if not self.busy:
+            self.history_filter_request = None
+            return False
+        return True
+
+    def history_filter_done(self):
+        if not getattr(self, 'history_filter_request', None):  # the Filter dialog was closed meanwhile
+            return
+        value, dialog = self.history_filter_request
+        self.history_filter_request = None
+        error = self.check_error
+        info = self.history_filter(value)
+        names = self.history_filter_names
+        if not error and info and names is not None:
+            if len(names) != len(info['codes']) or not all(names):
+                error = f'อ่านจาก Lyche ได้ {len(names)} แถว แต่ History มี {len(info["codes"])} เงื่อนไข'
+            else:
+                path = self.filter_names_file(info['project'])
+                try:
+                    cached = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    cached = {}
+                cached.update(zip(info['codes'], names))
+                save_json(path, cached)
+                self.write_log('อ่านชื่อตัวแปรของ Filter จาก Lyche: ' + ', '.join(f'{c}={n}' for c, n in zip(info['codes'], names)))
+                info = self.history_filter(value)
+        elif not error:
+            error = 'Worker สิ้นสุดก่อนได้ผล ดูรายละเอียดในบันทึก'
+        if dialog.isVisible():
+            dialog.set_history(info)
+            if error:
+                syntax_note(dialog, f'อ่านชื่อตัวแปรไม่สำเร็จ: {error}', ok=False)
 
     def edit_selected_post(self):
         """Toolbar '⚙ ตั้งค่า Step': the selected rows (all get the same settings), else the first row."""
@@ -10156,7 +10434,7 @@ class App(MacWindowMixin, QMainWindow):
         self.set_busy(True)
         self.state.setText({'windows': 'กำลังค้นหาหน้าต่าง…', 'banners': 'กำลังดึง Banner…', 'load': 'กำลังโหลด Banner…',
                             'check_items': 'กำลังเช็คข้อกับ Lyche…', 'items': 'กำลังดึงตัวแปรจาก Lyche…',
-                            'rescue': 'กำลังกู้หน้าต่าง Lyche…',
+                            'rescue': 'กำลังกู้หน้าต่าง Lyche…', 'history_filter': 'กำลังอ่าน Filter ของ History จาก Lyche…',
                             'run': 'กำลังรันคิว • F8 หยุดได้ทุกเมื่อ'}[action])
         self.process = QProcess(self)
         self.process.setWorkingDirectory(str(ROOT))
@@ -10167,7 +10445,7 @@ class App(MacWindowMixin, QMainWindow):
         program, arguments = onefile.worker_command(str(request))  # ONEFILE: this file with --worker
         self.process.start(program, arguments)
         self.focus_background = bool(config.get('background', True))
-        if self.focus_background and action in ('run', 'load', 'check_items', 'items'):
+        if self.focus_background and action in ('run', 'load', 'check_items', 'items', 'history_filter'):
             import ctypes
             self.user_window = ctypes.windll.user32.GetForegroundWindow()  # where the user is now
             self.focus_guard.start()
@@ -10226,11 +10504,13 @@ class App(MacWindowMixin, QMainWindow):
                             self.table.scrollToItem(self.table.item(row, 0))
                         self.autosave()
                         break
+            elif kind == 'history_filter':
+                self.history_filter_names = event['names']
             elif kind in ('log', 'stopped', 'error'):
                 self.write_log(event['text'])
                 if kind != 'log' and self.action == 'run':
                     self.run_message, self.run_event = event['text'], kind  # shown in the run summary, not a second popup
-                elif kind == 'error' and self.action in ('check_items', 'items'):
+                elif kind == 'error' and self.action in ('check_items', 'items', 'history_filter'):
                     self.check_error = event['text']  # shown in the Banner Manual dialog, not a second popup
                 elif kind == 'error':
                     self.error(event['text'])
@@ -10317,6 +10597,8 @@ class App(MacWindowMixin, QMainWindow):
             elif not error:
                 error = 'Worker สิ้นสุดก่อนได้ผล ดูรายละเอียดในบันทึก'
             QTimer.singleShot(0, lambda: callback(data, error))
+        if self.action == 'history_filter' and getattr(self, 'history_filter_request', None):
+            QTimer.singleShot(0, self.history_filter_done)
         if self.action == 'check_items' and getattr(self, 'check_callback', None):
             callback, self.check_callback = self.check_callback, None
             error = self.check_error or ('' if self.check_results is not None else 'Worker สิ้นสุดก่อนได้ผล ดูรายละเอียดในบันทึก')
